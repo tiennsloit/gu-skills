@@ -1,0 +1,95 @@
+{
+  "format": 1,
+  "name": "claude-session-memory-orchestration",
+  "description": "Project memory shared by gu and Claude Code. Every step of a task (the request, the plan, commands and their results, edits) is saved automatically, so unfinished work can be picked up in either tool. Use when a \"Resume\" block or memory snapshot appears, when the user asks to continue or resume, when starting work with several steps, and before searching the repository for something memory may already know.",
+  "from": "Claude Code",
+  "python": {
+    "requirements": "requirements.txt"
+  },
+  "mcpServers": {
+    "local-memory-sqlite": {
+      "command": "{{PYTHON}}",
+      "args": [
+        "{{RUNTIME}}/mcp_server.py"
+      ]
+    }
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{{PYTHON}}",
+            "args": [
+              "{{RUNTIME}}/hooks/memory_hook.py"
+            ],
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{{PYTHON}}",
+            "args": [
+              "{{RUNTIME}}/hooks/memory_hook.py"
+            ],
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|NotebookEdit|Read|Grep|Glob|Bash|TodoWrite|TaskCreate|TaskUpdate",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{{PYTHON}}",
+            "args": [
+              "{{RUNTIME}}/hooks/memory_hook.py"
+            ],
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{{PYTHON}}",
+            "args": [
+              "{{RUNTIME}}/hooks/memory_hook.py"
+            ],
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "{{PYTHON}}",
+            "args": [
+              "{{RUNTIME}}/hooks/memory_hook.py"
+            ],
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  },
+  "packedAt": "2026-10-27"
+}
