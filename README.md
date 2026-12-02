@@ -31,6 +31,10 @@ node "$env:TEMP\gu-skills\skills\claude-session-memory-orchestration\install.mjs
 
 No git? Download the repository as a ZIP from the green **Code** button, unzip it, and run the same `node …/install.mjs` line.
 
+The installer shows what it will change and asks first. Options:
+- `--yes` installs without asking.
+- `--claude` or `--gu` picks the tool. By default it installs for whichever of the two is set up on this computer.
+
 ## Install one of the plain skills
 
 These are a single `SKILL.md` each. Copy the folder into your skills folder:
