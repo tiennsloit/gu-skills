@@ -50,3 +50,7 @@ mkdir -p ~/.claude/skills && cp -R /tmp/gu-skills/skills/code-review ~/.claude/s
 ## Updates
 
 gucli.com/skills and this repository carry the same files. Pull again, or rerun the installer, to update.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
