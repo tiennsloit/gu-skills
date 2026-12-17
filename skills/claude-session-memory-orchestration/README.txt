@@ -6,5 +6,5 @@ Install (Node.js 18+; Python 3.9+ too if the skill uses Python):
   in gu:            /skill-install claude-session-memory-orchestration.zip
   without gu:       unzip claude-session-memory-orchestration.zip && node claude-session-memory-orchestration/install.mjs
 
-It installs for gu (~/.gonext) and Claude Code (~/.claude), whichever is set up on the machine;
+It installs for gu (~/.gu) and Claude Code (~/.claude), whichever is set up on the machine;
 --gu or --claude picks one, --dry-run shows the plan without writing anything.

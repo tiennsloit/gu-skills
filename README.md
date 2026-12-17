@@ -40,7 +40,7 @@ The installer shows what it will change and asks first. Options:
 These are a single `SKILL.md` each. Copy the folder into your skills folder:
 
 - Claude Code: `~/.claude/skills/<name>/SKILL.md`
-- gu: `~/.gonext/skills/<name>/SKILL.md`
+- gu: `~/.gu/skills/<name>/SKILL.md`
 
 ```bash
 git clone --depth 1 https://github.com/tiennsloit/gu-skills.git /tmp/gu-skills

@@ -36,6 +36,7 @@ from memory_cli import (  # noqa: E402
     op_list_tasks,
     op_recent_code_changes,
     op_recent_steps,
+    NEW_TASK_REQUEST,
     op_resolve_current_task_id,
     op_resolve_project_for_cwd,
     op_save_code_change,
@@ -333,6 +334,12 @@ def resolve_project_and_task(
     session_task_id = get_session_task_id(cwd, session_id)
     with connect_db(db_path) as conn:
         project_id, project_name = op_resolve_project_for_cwd(conn, cwd)
+        if not prompt and session_task_id is None:
+            # GH #584: the rest of a turn that asked for a NEW task (its tool steps, its Stop) stays without
+            # one until the agent saves it — never the project's newest task by default.
+            sess = op_session_get(conn, session_id) or {}
+            if NEW_TASK_REQUEST.search(str(sess.get("goal") or "")):
+                return project_name, None
         task_id = op_resolve_current_task_id(
             conn,
             project=project_name,
@@ -341,7 +348,8 @@ def resolve_project_and_task(
             prompt=prompt,
             session_task_id=session_task_id,
         )
-    if task_id is not None:
+    if task_id is not None or (prompt and NEW_TASK_REQUEST.search(prompt)):
+        # GH #584: a request for a NEW task also drops the task the session had, until one is saved.
         set_session_task_id(cwd, session_id, task_id)
     return project_name, task_id
 
@@ -790,6 +798,12 @@ def handle_post_tool_use(payload: dict[str, Any]) -> None:
             op_session_update(conn, session_id, tool=TOOL, count_step=True, finished=0)
 
 
+# GH #584: gu stopped the turn itself before it was done — its free-model allowance pause ("Paused — this
+# month's …", before 1.0.940 "Paused: …"). Work was cut off, so it is resumable, like a session that ended
+# without a finish.
+PAUSED_ANSWER = re.compile(r"^\s*Paused\s*[—:-]")
+
+
 def handle_stop(payload: dict[str, Any]) -> None:
     if payload.get("stop_hook_active"):
         return
@@ -799,7 +813,8 @@ def handle_stop(payload: dict[str, Any]) -> None:
     step_n = next_step_number(root, session_id)
     project, task_id = resolve_project_and_task(root, session_id)
 
-    outcome = detect_outcome(full_msg) if full_msg else "partial"
+    paused = bool(PAUSED_ANSWER.match(full_msg))
+    outcome = "paused" if paused else detect_outcome(full_msg) if full_msg else "partial"
     recap_points = [mask_secrets(p) for p in extract_recap_points(full_msg)] if full_msg else []
     headline = mask_secrets(first_meaningful_line(full_msg, limit=200)) if full_msg else "turn completed"
 
@@ -839,7 +854,7 @@ def handle_stop(payload: dict[str, Any]) -> None:
             next_hint=next_action or "resume from memory on next session", project=project, task_id=task_id, tool=TOOL,
         )
         op_session_update(
-            conn, session_id, tool=TOOL, task_id=task_id, finished=1, outcome=outcome,
+            conn, session_id, tool=TOOL, task_id=task_id, outcome=outcome, **({"finished": 0, "ended": 1} if paused else {"finished": 1}),
             recap=" | ".join([headline, *recap_points])[:1500], next_action=next_action,
         )
         close_taken_over(root, conn, session_id, plan)

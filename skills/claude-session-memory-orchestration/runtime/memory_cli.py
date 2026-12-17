@@ -866,6 +866,9 @@ def op_backfill_code_change_task_ids(
     return updated
 
 
+NEW_TASK_REQUEST = re.compile(r"(?i)\b(?:create|make|open|start|add)\s+(?:a\s+)?(?:new\s+)?(?:local\s+)?task\b")
+
+
 def op_resolve_current_task_id(
     conn: sqlite3.Connection,
     project: str | None = None,
@@ -885,6 +888,10 @@ def op_resolve_current_task_id(
     named = op_task_from_text(conn, prompt, project_id)
     if named is not None:
         return named
+    # "create a task and work on …" is NEW work. Filing it under whichever task happened to be open makes
+    # "where were we" name the wrong task, so there is no task until the agent saves its own.
+    if NEW_TASK_REQUEST.search(prompt or ""):
+        return None
 
     if session_task_id is not None:
         row = conn.execute(
@@ -1386,6 +1393,79 @@ def cmd_resume(args: argparse.Namespace) -> None:
     else:
         print(format_resume_block(st, max_chars=6000) if st else "Nothing to resume: every recent session finished its plan.")
 
+
+
+# ---- GH #595: the task the NEXT message is recorded under, shown in gu's bar; /task switches it ----
+
+HOOK_STATE_FILE = ".hook_state.json"
+
+
+def _hook_state_path(root: Path) -> Path:
+    return root / ".claude-memory" / HOOK_STATE_FILE
+
+
+def _read_hook_state(root: Path) -> dict[str, Any]:
+    try:
+        return json.loads(_hook_state_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def op_current_task(root: Path, session_id: str = "") -> dict[str, Any] | None:
+    """What a message with no task named in it would be recorded under, for this session.
+    None when the project has no memory yet (nothing is created to answer)."""
+    db_path = root / ".claude-memory" / "index" / "steps.db"
+    if not db_path.is_file():
+        return None
+    st = _read_hook_state(root)
+    raw = st.get(f"task_{session_id}") if session_id else None
+    session_task_id = int(raw) if raw is not None else None
+    with connect_db(db_path) as conn:
+        project_id, project = op_resolve_project_for_cwd(conn, root, create=False)
+        task_id = op_resolve_current_task_id(conn, project=project, project_id=project_id, cwd=root,
+                                             session_task_id=session_task_id)
+        task = op_get_task(conn, task_id) if task_id is not None else None
+        open_tasks = []
+        if project_id is not None:
+            open_tasks = [dict(r) for r in conn.execute(
+                "SELECT id, title, status, updated_at FROM tasks WHERE project_id = ? AND status IN ('todo','in_progress','blocked') "
+                "ORDER BY updated_at DESC LIMIT 30", (project_id,)).fetchall()]
+    return {
+        "project": project,
+        "task": ({"id": task["id"], "title": task.get("title", ""), "status": task.get("status", "")} if task else None),
+        # why: so the bar can say "this session's" vs "the project's newest" — the second is the one that misfiles
+        "chosen": bool(session_task_id is not None and task and int(task["id"]) == session_task_id),
+        "open": open_tasks,
+    }
+
+
+def op_set_session_task(root: Path, session_id: str, task_id: int) -> dict[str, Any]:
+    """Record `task_id` as this session's task — the hook files the next steps under it — and mark it
+    as the one being worked on now (so the newest-in-progress rule (#285) does not move it away)."""
+    db_path = root / ".claude-memory" / "index" / "steps.db"
+    with connect_db(db_path) as conn:
+        task = op_get_task(conn, task_id)
+        if not task:
+            raise SystemExit(f"no task #{task_id} in this project's memory")
+        conn.execute("UPDATE tasks SET updated_at = ?, status = CASE WHEN status = 'todo' THEN 'in_progress' ELSE status END WHERE id = ?",
+                     (utc_now_iso(), task_id))
+        conn.commit()
+    st = _read_hook_state(root)
+    st[f"task_{session_id}"] = int(task_id)
+    path = _hook_state_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(st, ensure_ascii=True, indent=2), encoding="utf-8")
+    return {"id": task["id"], "title": task.get("title", "")}
+
+
+def cmd_current_task(args: argparse.Namespace) -> None:
+    root = find_project_root(Path(args.cwd or Path.cwd()))
+    print_json({"status": "ok", "command": "current-task", "root": str(root), "current": op_current_task(root, args.session)})
+
+
+def cmd_set_task(args: argparse.Namespace) -> None:
+    root = find_project_root(Path(args.cwd or Path.cwd()))
+    print_json({"status": "ok", "command": "set-task", "task": op_set_session_task(root, args.session, int(args.task))})
 
 
 def write_checkpoint_backup_md(db_path: Path, checkpoint: dict[str, Any]) -> str:
@@ -2183,6 +2263,17 @@ def build_parser() -> argparse.ArgumentParser:
     resume_parser.add_argument("--session", default="", help="one session id")
     resume_parser.add_argument("--json", action="store_true", help="print JSON")
     resume_parser.set_defaults(func=cmd_resume)
+
+    cur_parser = subparsers.add_parser("current-task", help="The task the next message would be recorded under (GH #595)")
+    cur_parser.add_argument("--cwd", default="", help="folder (default: the current one); its project root is used")
+    cur_parser.add_argument("--session", default="", help="the session id the hooks are given")
+    cur_parser.set_defaults(func=cmd_current_task)
+
+    set_parser = subparsers.add_parser("set-task", help="Record this session's work under a task (GH #595)")
+    set_parser.add_argument("--cwd", default="", help="folder (default: the current one)")
+    set_parser.add_argument("--session", required=True, help="the session id the hooks are given")
+    set_parser.add_argument("--task", required=True, help="task id")
+    set_parser.set_defaults(func=cmd_set_task)
 
     merge_parser = subparsers.add_parser(
         "merge-fragments",

@@ -19,8 +19,8 @@
  *                  env?: [names asked for at install], notes?: [ … ] }
  *
  * Paths in the manifest and in the packed text files are placeholders, filled in here:
- *   {{SKILL}}    the skill's folder (one per tool: ~/.gonext/skills/<name>, ~/.claude/skills/<name>)
- *   {{RUNTIME}}  <base>/skill-runtime/<name>, <base> = ~/.gonext if gu is a target, else ~/.claude
+ *   {{SKILL}}    the skill's folder (one per tool: ~/.gu/skills/<name>, ~/.claude/skills/<name>)
+ *   {{RUNTIME}}  <base>/skill-runtime/<name>, <base> = ~/.gu if gu is a target, else ~/.claude
  *   {{PYTHON}}   the runtime's own venv python (built here from requirements.txt), else python3
  *   {{HOME}}     the home folder;  {{ENV:NAME}}  NAME from the terminal's environment (never packed)
  *
@@ -287,13 +287,31 @@ function sameTree(files, dir, vars) {
  * What installing `pkg` would do → a plan for applyInstall and for showing the user. `targets`
  * left out = every tool that is on this machine (its folder exists).
  */
+/** GH #752: `requires: git` or `requires: [git, gh]` in a SKILL.md's frontmatter → ["git", "gh"]. */
+export function requiredPrograms(text) {
+  const t = String(text ?? "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  if (!t.startsWith("---\n")) return [];
+  const end = t.indexOf("\n---", 4);
+  const m = /^requires\s*:\s*(.*)$/im.exec(t.slice(4, end < 0 ? t.length : end));
+  if (!m) return [];
+  return m[1].replace(/[[\]"']/g, "").split(/[\s,]+/).filter((n) => /^[A-Za-z0-9][A-Za-z0-9._+-]{0,40}$/.test(n));
+}
+
+/** Is `name` a program on PATH (with PATHEXT on Windows)? No process is started. */
+export function onPath(name, { env = process.env, platform = process.platform, exists = existsSync } = {}) {
+  const win = platform === "win32";
+  const dirs = String(env.PATH ?? env.Path ?? "").split(win ? ";" : ":").filter(Boolean);
+  const exts = win ? ["", ...String(env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean)] : [""];
+  return dirs.some((d) => exts.some((x) => exists(join(d, name + x))));
+}
+
 export function planInstall(pkg, { home = homedir(), targets, platform = process.platform, env = process.env } = {}) {
   const { manifest: m } = pkg;
   const name = m.name;
-  const found = TARGETS.filter((t) => existsSync(join(home, t === "gu" ? ".gonext" : ".claude")));
+  const found = TARGETS.filter((t) => existsSync(join(home, t === "gu" ? ".gu" : ".claude")));
   const use = targets?.length ? targets : found;
-  if (!use.length) throw new Error("neither gu (~/.gonext) nor Claude Code (~/.claude) is set up here — pass --gu or --claude");
-  const base = join(home, use.includes("gu") ? ".gonext" : ".claude");
+  if (!use.length) throw new Error("neither gu (~/.gu) nor Claude Code (~/.claude) is set up here — pass --gu or --claude");
+  const base = join(home, use.includes("gu") ? ".gu" : ".claude");
   const runtime = join(base, "skill-runtime", name);
   // platform-ok: only for a package whose command is {{PYTHON}} with no venv — "python" on Windows (not the Store stub's name).
   const python = m.python ? venvPython(runtime, platform) : platform === "win32" ? "python" : "python3";
@@ -305,20 +323,20 @@ export function planInstall(pkg, { home = homedir(), targets, platform = process
   }
   const warnings = [];
   const items = [];
-  const runtimeVars = { skill: join(home, ".gonext", "skills", name), runtime, python, home, env: envValues };
+  const runtimeVars = { skill: join(home, ".gu", "skills", name), runtime, python, home, env: envValues };
   const runtimeStatus = !pkg.runtime.size ? "same" : sameTree(pkg.runtime, runtime, runtimeVars) ? "same" : existsSync(runtime) ? "differs" : "new";
   if (pkg.runtime.size) items.push({ kind: "runtime", to: runtime, status: runtimeStatus, files: pkg.runtime.size });
   // The venv is (re)built when it is missing or the runtime (so maybe requirements.txt) changed.
   if (m.python) items.push({ kind: "python", to: runtime, requirements: m.python.requirements, status: runtimeStatus === "same" && existsSync(python) ? "same" : "new" });
   for (const t of use) {
-    const dot = t === "gu" ? ".gonext" : ".claude";
+    const dot = t === "gu" ? ".gu" : ".claude";
     const skillDir = join(home, dot, "skills", name);
     const vars = { skill: skillDir, runtime, python, home, env: envValues };
     items.push({ kind: "skill", target: t, to: skillDir, vars, status: sameTree(pkg.skill, skillDir, vars) ? "same" : existsSync(skillDir) ? "differs" : "new" });
 
     const servers = isObj(m.mcpServers) ? m.mcpServers : {};
     if (Object.keys(servers).length) {
-      const file = t === "gu" ? join(home, ".gonext", "mcp.json") : join(home, ".claude.json");
+      const file = t === "gu" ? join(home, ".gu", "mcp.json") : join(home, ".claude.json");
       const cur = readJsonFile(file);
       if (cur.error) warnings.push(`${file} is ${cur.error} — its MCP servers are left alone`);
       for (const [sname, entry] of Object.entries(servers)) {
@@ -354,7 +372,9 @@ export function planInstall(pkg, { home = homedir(), targets, platform = process
       items.push({ kind: "hooks", target: t, file, hooks, events, replaced, blocked: !!cur.error, status: added ? (replaced.length ? "differs" : "new") : "same" });
     }
   }
-  return { name, manifest: m, pkg, home, base, runtime, python, targets: use, items, missingEnv, warnings, notes: Array.isArray(m.notes) ? m.notes.map(String) : [] };
+  // GH #752: programs the skill says it needs (`requires: git`) that are not on this machine's PATH.
+  const needs = requiredPrograms(pkg.skill.get("SKILL.md")?.data?.toString("utf8") ?? "").filter((n) => !onPath(n, { env, platform }));
+  return { name, manifest: m, pkg, home, base, runtime, python, targets: use, items, missingEnv, needs, warnings, notes: Array.isArray(m.notes) ? m.notes.map(String) : [] };
 }
 
 // ---- doing it ----------------------------------------------------------------------------------
@@ -413,7 +433,7 @@ export function applyInstall(plan, { say = () => {}, run = spawnSync, now = new 
     try {
       if (it.kind === "runtime" && it.status !== "same") {
         backup(it.to, "runtime");
-        writeFiles(it.to, plan.pkg.runtime, { skill: join(plan.home, ".gonext", "skills", plan.name), runtime: plan.runtime, python: plan.python, home: plan.home, env: {} });
+        writeFiles(it.to, plan.pkg.runtime, { skill: join(plan.home, ".gu", "skills", plan.name), runtime: plan.runtime, python: plan.python, home: plan.home, env: {} });
         done.push(`runtime → ${it.to}`);
       } else if (it.kind === "python" && it.status !== "same") {
         const py = findPython({ run });
@@ -482,6 +502,7 @@ export function describePlan(plan, tilde = (p) => p) {
     }
   }
   for (const k of plan.missingEnv) out.push(`  ! ${k} is not set here — set it and install again`);
+  if (plan.needs?.length) out.push(`  ! this skill needs ${plan.needs.join(", ")}, which is not installed here — install it before using the skill`);
   for (const w of plan.warnings) out.push(`  ! ${w}`);
   for (const n of plan.notes) out.push(`  note: ${n}`);
   return out;
