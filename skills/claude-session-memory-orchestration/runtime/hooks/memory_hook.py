@@ -50,7 +50,90 @@ MAX_CONTEXT_CHARS = 3200
 STATE_FILE = ".hook_state.json"
 DB_REL = Path(".claude-memory/index/steps.db")
 # gu runs this same hook (dialect "claude") and sets GU_HOOK_EVENT; Claude Code does not.
+# Codex and Gemini CLI are told apart from the payload, in main() (see normalize_payload).
 TOOL = "gu" if os.environ.get("GU_HOOK_EVENT") else "claude"
+# The event name as the calling tool knows it: an answer has to name it back.
+NATIVE_EVENT = ""
+
+GEMINI_EVENTS = {"BeforeAgent": "UserPromptSubmit", "AfterTool": "PostToolUse", "AfterAgent": "Stop"}
+GEMINI_TOOLS = {
+    "run_shell_command": "Bash", "replace": "Edit", "write_file": "Write", "read_file": "Read",
+    "search_file_content": "Grep", "grep_search": "Grep", "glob": "Glob", "write_todos": "TodoWrite",
+}
+PATCH_FILE = re.compile(r"^\*\*\* (Add|Update) File: (.+?)\s*$")
+
+
+def detect_tool(payload: dict[str, Any]) -> str:
+    if os.environ.get("GU_HOOK_EVENT"):
+        return "gu"
+    event = str(payload.get("hook_event_name", ""))
+    if event in GEMINI_EVENTS or os.environ.get("GEMINI_SESSION_ID"):
+        return "gemini"
+    transcript = str(payload.get("transcript_path") or "").replace("\\", "/")
+    if "turn_id" in payload or "/.codex/" in transcript:
+        return "codex"
+    return "claude"
+
+
+def patch_edits(patch: str) -> list[tuple[str, dict[str, Any]]]:
+    """Codex's apply_patch → one Edit or Write per file it adds or updates."""
+    out: list[tuple[str, dict[str, Any]]] = []
+    kind, path, added = "", "", []
+
+    def flush() -> None:
+        if not path:
+            return
+        text = "\n".join(added)
+        if kind == "Add":
+            out.append(("Write", {"file_path": path, "content": text}))
+        else:
+            out.append(("Edit", {"file_path": path, "new_string": text}))
+
+    for line in patch.splitlines():
+        m = PATCH_FILE.match(line)
+        if m:
+            flush()
+            kind, path, added = m.group(1), m.group(2), []
+        elif line.startswith("*** Move to: ") and path:
+            path = line[len("*** Move to: "):].strip()
+        elif line.startswith("*** "):
+            flush()
+            kind, path, added = "", "", []
+        elif path and line.startswith("+"):
+            added.append(line[1:])
+        elif path and kind == "Update" and added:
+            flush()  # the first run of new lines is what locates the edit in the file
+            path = ""
+    flush()
+    return out
+
+
+def normalize_payload(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """The payloads to handle, in Claude Code's vocabulary. Claude Code's and gu's pass through."""
+    event = str(payload.get("hook_event_name", ""))
+    if TOOL == "gemini":
+        p = {**payload, "hook_event_name": GEMINI_EVENTS.get(event, event)}
+        if event == "AfterAgent":
+            p["last_assistant_message"] = payload.get("prompt_response") or ""
+        if event == "AfterTool":
+            name = str(payload.get("tool_name", ""))
+            p["tool_name"] = GEMINI_TOOLS.get(name, name)
+            resp = payload.get("tool_response")
+            if isinstance(resp, dict) and "llmContent" in resp:
+                body = resp.get("llmContent")
+                if isinstance(body, list):
+                    body = "\n".join(str(x.get("text", "")) if isinstance(x, dict) else str(x) for x in body)
+                err = resp.get("error")
+                p["tool_response"] = {"stdout": str(body or ""), "stderr": str(err or "")}
+            if p["tool_name"] == "TodoWrite":
+                todos = (payload.get("tool_input") or {}).get("todos") or []
+                p["tool_input"] = {"todos": [{"content": t.get("description") or t.get("content") or "", "status": t.get("status", "pending")}
+                                             for t in todos if isinstance(t, dict)]}
+        return [p]
+    if TOOL == "codex" and event == "PostToolUse" and payload.get("tool_name") == "apply_patch":
+        patch = str((payload.get("tool_input") or {}).get("command", ""))
+        return [{**payload, "tool_name": name, "tool_input": ti} for name, ti in patch_edits(patch)]
+    return [payload]
 
 
 def where(payload: dict[str, Any]) -> tuple[Path, Path, Path]:
@@ -448,7 +531,7 @@ def emit_context(event: str, context: str) -> None:
         json.dumps(
             {
                 "hookSpecificOutput": {
-                    "hookEventName": event,
+                    "hookEventName": NATIVE_EVENT or event,
                     "additionalContext": context,
                 }
             },
@@ -913,19 +996,24 @@ def handle_session_end(payload: dict[str, Any]) -> None:
 
 
 def main() -> None:
+    global TOOL, NATIVE_EVENT
     try:
-        payload = read_payload()
-        event = str(payload.get("hook_event_name", ""))
-        if event == "SessionStart":
-            handle_session_start(payload)
-        elif event == "UserPromptSubmit":
-            handle_user_prompt_submit(payload)
-        elif event == "PostToolUse":
-            handle_post_tool_use(payload)
-        elif event == "Stop":
-            handle_stop(payload)
-        elif event == "SessionEnd":
-            handle_session_end(payload)
+        raw = read_payload()
+        TOOL = detect_tool(raw)
+        NATIVE_EVENT = str(raw.get("hook_event_name", ""))
+        for payload in normalize_payload(raw):
+            event = str(payload.get("hook_event_name", ""))
+            if event == "SessionStart":
+                handle_session_start(payload)
+            elif event == "UserPromptSubmit":
+                handle_user_prompt_submit(payload)
+            elif event == "PostToolUse":
+                handle_post_tool_use(payload)
+            elif event == "Stop":
+                handle_stop(payload)
+            elif event == "SessionEnd":
+                handle_session_end(payload)
+        payload = raw
         if payload.get("session_id"):
             _cwd, root, _db = where(payload)
             mark_event_done(root, str(payload["session_id"]))

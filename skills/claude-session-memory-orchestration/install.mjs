@@ -19,15 +19,19 @@
  *                  env?: [names asked for at install], notes?: [ … ] }
  *
  * Paths in the manifest and in the packed text files are placeholders, filled in here:
- *   {{SKILL}}    the skill's folder (one per tool: ~/.gu/skills/<name>, ~/.claude/skills/<name>)
- *   {{RUNTIME}}  <base>/skill-runtime/<name>, <base> = ~/.gu if gu is a target, else ~/.claude
+ *   {{SKILL}}    the skill's folder: ~/.gu/skills/<name>, ~/.claude/skills/<name>, and for Codex and
+ *                Gemini CLI the folder they both read, ~/.agents/skills/<name>
+ *   {{RUNTIME}}  <base>/skill-runtime/<name>, <base> = ~/.gu if gu is a target, else the first
+ *                target's own folder (~/.claude, ~/.codex, ~/.gemini)
  *   {{PYTHON}}   the runtime's own venv python (built here from requirements.txt), else python3
  *   {{HOME}}     the home folder;  {{ENV:NAME}}  NAME from the terminal's environment (never packed)
  *
  * Hooks are written in Claude Code's vocabulary. Claude gets them as they are, in
  * ~/.claude/settings.json; gu gets them under its own event names with dialect "claude", so gu
  * speaks Claude's input format to the same script (gu_hooks.py). A hook from an older install of
- * the same script (same path inside the runtime) is replaced, not doubled.
+ * the same script (same path inside the runtime) is replaced, not doubled. Codex gets them in
+ * ~/.codex/hooks.json with the command as one line; Gemini CLI gets them in ~/.gemini/settings.json
+ * under its own event names, timeouts in milliseconds. The script sees each tool's own payload.
  *
  * Nothing is overwritten without a copy: a skill folder, runtime or settings file that changes is
  * first copied to <base>/skill-backups/<name>-<time>/. A config file that is not valid JSON is
@@ -43,7 +47,20 @@ import { inflateRawSync } from "node:zlib";
 export const FORMAT = 1;
 export const MANIFEST = "skill.json";
 export const NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
-export const TARGETS = ["gu", "claude"];
+export const TARGETS = ["gu", "claude", "codex", "gemini"];
+const LABELS = { gu: "gu", claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI" };
+const targetDirs = (home, t) => {
+  const dot = join(home, `.${t}`);
+  return {
+    dot,
+    skills: t === "codex" || t === "gemini" ? join(home, ".agents", "skills") : join(dot, "skills"),
+    servers: { gu: join(dot, "mcp.json"), claude: join(home, ".claude.json"), codex: join(dot, "config.toml"), gemini: join(dot, "settings.json") }[t],
+    hooks: join(dot, t === "codex" ? "hooks.json" : "settings.json"),
+  };
+};
+/** Claude Code's events and tool names → Gemini CLI's. */
+export const CLAUDE_TO_GEMINI = { SessionStart: "SessionStart", UserPromptSubmit: "BeforeAgent", PostToolUse: "AfterTool", Stop: "AfterAgent", SessionEnd: "SessionEnd" };
+const GEMINI_TOOLS = { Bash: "run_shell_command", Edit: "replace", Write: "write_file", Read: "read_file", Grep: "search_file_content|grep_search", Glob: "glob", TodoWrite: "write_todos" };
 /** Claude Code's hook events → gu's moments (hooks-config.mjs has the same table). */
 export const CLAUDE_TO_GU = { SessionStart: "onStart", UserPromptSubmit: "onAsk", PostToolUse: "onToolDone", Stop: "onTurnEnd" };
 /** Claude Code events gu has no moment for: installed for Claude Code only (#284). */
@@ -236,7 +253,72 @@ function hookKey(h) {
 /** Does an installed hook run the same script (by its path inside the runtime/skill)? */
 function runsSame(installed, key) {
   if (!key) return false;
-  return [installed.command, ...(Array.isArray(installed.args) ? installed.args : [])].some((a) => slash(a).endsWith("/" + key));
+  if (Array.isArray(installed.args)) return [installed.command, ...installed.args].some((a) => slash(a).endsWith("/" + key));
+  const line = slash(installed.command ?? "");
+  return line.endsWith("/" + key) || [`/${key}"`, `/${key}'`, `/${key} `].some((x) => line.includes(x));
+}
+
+/** One argument of a hook's command line, quoted for the shell that will run it. */
+export function shellArg(s, platform = process.platform) {
+  const v = String(s);
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(v)) return v;
+  return platform === "win32" ? `"${v.replace(/"/g, '\\"')}"` : `'${v.replace(/'/g, `'\\''`)}'`;
+}
+
+/** A manifest hook group (Claude Code's shape, already filled in) as `t` wants it. */
+function hookGroupFor(t, ev, g, platform) {
+  if (t !== "codex" && t !== "gemini") return g;
+  const hooks = g.hooks.map((h) => {
+    const command = [h.command, ...(Array.isArray(h.args) ? h.args : [])].map((a) => shellArg(a, platform)).join(" ");
+    let timeout = h.timeout;
+    if (t === "codex" && ev === "SessionEnd") timeout = Math.min(timeout ?? 3, 3); // Codex allows 3 s here
+    if (t === "gemini" && timeout) timeout *= 1000;
+    return { type: "command", command, ...(timeout ? { timeout } : {}) };
+  });
+  let matcher = g.matcher;
+  if (t === "gemini" && matcher) {
+    matcher = [...new Set(matcher.split("|").map((n) => GEMINI_TOOLS[n]).filter(Boolean))].join("|");
+  }
+  return { ...g, matcher, hooks };
+}
+
+// ---- Codex's config.toml: only our own [mcp_servers.<name>] tables are ever touched ------------
+
+function tomlServer(name, entry) {
+  const q = (v) => JSON.stringify(String(v)); // a JSON string is a valid TOML basic string
+  const lines = [`[mcp_servers.${name}]`, `command = ${q(entry.command)}`, `args = [${(entry.args ?? []).map(q).join(", ")}]`];
+  if (isObj(entry.env) && Object.keys(entry.env).length) {
+    lines.push("", `[mcp_servers.${name}.env]`, ...Object.entries(entry.env).map(([k, v]) => `${q(k)} = ${q(v)}`));
+  }
+  return lines.join("\n") + "\n";
+}
+
+/** → { before, have, after }: `have` is the server's tables as they stand ("" = not there). */
+export function splitToml(text, name) {
+  const lines = String(text).split(/(?<=\n)/);
+  const mine = (l) => {
+    const m = l.match(/^\s*\[\s*mcp_servers\s*\.\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*(?:\.[^\]]*)?\]/);
+    return !!m && (m[1] ?? m[2] ?? m[3]) === name;
+  };
+  const header = (l) => /^\s*\[\[?[^\]]+\]\]?\s*(#.*)?$/.test(l.replace(/\r?\n$/, ""));
+  const start = lines.findIndex(mine);
+  if (start < 0) return { before: String(text), have: "", after: "" };
+  let end = start + 1;
+  while (end < lines.length && (!header(lines[end]) || mine(lines[end]))) end++;
+  return { before: lines.slice(0, start).join(""), have: lines.slice(start, end).join(""), after: lines.slice(end).join("") };
+}
+
+function writeToml(file, name, entry) {
+  const text = existsSync(file) ? readFileSync(file, "utf8") : "";
+  const { before, have, after } = splitToml(text, name);
+  const block = tomlServer(name, entry);
+  let out;
+  if (have) out = before + block + (after ? "\n" + after : "");
+  else out = text + (text && !text.endsWith("\n") ? "\n" : "") + (text.trim() ? "\n" : "") + block;
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmp, out, { encoding: "utf8", mode: existsSync(file) ? statSync(file).mode & 0o777 : 0o600 });
+  renameSync(tmp, file);
 }
 
 /**
@@ -308,10 +390,10 @@ export function onPath(name, { env = process.env, platform = process.platform, e
 export function planInstall(pkg, { home = homedir(), targets, platform = process.platform, env = process.env } = {}) {
   const { manifest: m } = pkg;
   const name = m.name;
-  const found = TARGETS.filter((t) => existsSync(join(home, t === "gu" ? ".gu" : ".claude")));
+  const found = TARGETS.filter((t) => existsSync(targetDirs(home, t).dot));
   const use = targets?.length ? targets : found;
-  if (!use.length) throw new Error("neither gu (~/.gu) nor Claude Code (~/.claude) is set up here — pass --gu or --claude");
-  const base = join(home, use.includes("gu") ? ".gu" : ".claude");
+  if (!use.length) throw new Error("none of gu (~/.gu), Claude Code (~/.claude), Codex (~/.codex) or Gemini CLI (~/.gemini) is set up here — pass --gu, --claude, --codex or --gemini");
+  const base = targetDirs(home, use.includes("gu") ? "gu" : use[0]).dot;
   const runtime = join(base, "skill-runtime", name);
   // platform-ok: only for a package whose command is {{PYTHON}} with no venv — "python" on Windows (not the Store stub's name).
   const python = m.python ? venvPython(runtime, platform) : platform === "win32" ? "python" : "python3";
@@ -329,19 +411,28 @@ export function planInstall(pkg, { home = homedir(), targets, platform = process
   // The venv is (re)built when it is missing or the runtime (so maybe requirements.txt) changed.
   if (m.python) items.push({ kind: "python", to: runtime, requirements: m.python.requirements, status: runtimeStatus === "same" && existsSync(python) ? "same" : "new" });
   for (const t of use) {
-    const dot = t === "gu" ? ".gu" : ".claude";
-    const skillDir = join(home, dot, "skills", name);
+    const dirs = targetDirs(home, t);
+    const skillDir = join(dirs.skills, name);
     const vars = { skill: skillDir, runtime, python, home, env: envValues };
-    items.push({ kind: "skill", target: t, to: skillDir, vars, status: sameTree(pkg.skill, skillDir, vars) ? "same" : existsSync(skillDir) ? "differs" : "new" });
+    // Codex and Gemini CLI read the same folder: one copy for the two.
+    if (!items.some((i) => i.kind === "skill" && i.to === skillDir)) {
+      items.push({ kind: "skill", target: t, to: skillDir, vars, status: sameTree(pkg.skill, skillDir, vars) ? "same" : existsSync(skillDir) ? "differs" : "new" });
+    }
 
     const servers = isObj(m.mcpServers) ? m.mcpServers : {};
     if (Object.keys(servers).length) {
-      const file = t === "gu" ? join(home, ".gu", "mcp.json") : join(home, ".claude.json");
-      const cur = readJsonFile(file);
+      const file = dirs.servers;
+      const toml = t === "codex";
+      const cur = toml ? {} : readJsonFile(file);
       if (cur.error) warnings.push(`${file} is ${cur.error} — its MCP servers are left alone`);
       for (const [sname, entry] of Object.entries(servers)) {
         const want = fillDeep({ command: entry.command, args: entry.args ?? [], ...(isObj(entry.env) && Object.keys(entry.env).length ? { env: entry.env } : {}) }, vars);
         if (t === "claude") want.type = "stdio";
+        if (toml) {
+          const have = existsSync(file) ? splitToml(readFileSync(file, "utf8"), sname).have : "";
+          items.push({ kind: "server", target: t, name: sname, file, entry: want, toml, status: !have ? "new" : have.trim() === tomlServer(sname, want).trim() ? "same" : "differs" });
+          continue;
+        }
         const have = cur.data?.mcpServers?.[sname];
         items.push({ kind: "server", target: t, name: sname, file, entry: want, blocked: !!cur.error, status: !have ? "new" : sameJson(have, want) ? "same" : "differs" });
       }
@@ -349,7 +440,7 @@ export function planInstall(pkg, { home = homedir(), targets, platform = process
 
     const hookDefs = isObj(m.hooks) ? m.hooks : {};
     if (Object.keys(hookDefs).length) {
-      const file = join(home, dot, "settings.json");
+      const file = dirs.hooks;
       const cur = readJsonFile(file);
       if (cur.error) warnings.push(`${file} is ${cur.error} — no hooks are added to it`);
       let hooks = cur.data?.hooks ?? {};
@@ -358,13 +449,15 @@ export function planInstall(pkg, { home = homedir(), targets, platform = process
       const events = [];
       for (const [ev, groups] of Object.entries(hookDefs)) {
         if (t === "gu" && !(ev in CLAUDE_TO_GU)) continue; // a Claude-only event: gu never fires it
-        events.push(ev);
-        const filled = (Array.isArray(groups) ? groups : []).map((g) => ({
+        if (t === "gemini" && !(ev in CLAUDE_TO_GEMINI)) continue;
+        const as = t === "gu" ? CLAUDE_TO_GU[ev] : t === "gemini" ? CLAUDE_TO_GEMINI[ev] : ev;
+        events.push(t === "gemini" ? as : ev);
+        const filled = (Array.isArray(groups) ? groups : []).map((g) => hookGroupFor(t, ev, {
           matcher: g.matcher ?? "",
           hooks: fillDeep(g.hooks ?? [], vars),
           keys: (g.hooks ?? []).map(hookKey),
-        }));
-        const r = mergeHooks(hooks, t === "gu" ? CLAUDE_TO_GU[ev] : ev, filled, t === "gu" ? { dialect: "claude" } : {});
+        }, platform));
+        const r = mergeHooks(hooks, as, filled, t === "gu" ? { dialect: "claude" } : {});
         hooks = r.hooks;
         replaced.push(...r.replaced);
         added += r.added;
@@ -454,6 +547,10 @@ export function applyInstall(plan, { say = () => {}, run = spawnSync, now = new 
         backup(it.to, `${it.target}-skill`);
         writeFiles(it.to, plan.pkg.skill, it.vars);
         done.push(`${it.target}: skill → ${it.to}`);
+      } else if (it.kind === "server" && it.toml && it.status !== "same") {
+        backup(it.file, `${it.target}-config.toml`);
+        writeToml(it.file, it.name, it.entry);
+        done.push(`${it.target}: MCP server ${it.name} → ${it.file}`);
       } else if (it.kind === "server" && it.status !== "same" && !it.blocked) {
         const cur = readJsonFile(it.file);
         if (cur.error) throw new Error(`${it.file} is ${cur.error}`);
@@ -479,8 +576,15 @@ export function applyInstall(plan, { say = () => {}, run = spawnSync, now = new 
 }
 
 /** What to do after installing, for the tools that got it. */
-export const nextStep = (plan) =>
-  plan.targets.length === 2 ? "Start a new gu or Claude Code session to use it." : plan.targets[0] === "gu" ? "Start a new gu session (/reset) to use it." : "Start a new Claude Code session to use it.";
+export const nextStep = (plan) => {
+  const names = plan.targets.map((t) => LABELS[t]);
+  const list = names.length > 1 ? `${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}` : names[0];
+  const start = plan.targets.length === 1 && plan.targets[0] === "gu" ? "Start a new gu session (/reset) to use it." : `Start a new ${list} session to use it.`;
+  const trust = plan.targets.includes("codex") && plan.items.some((i) => i.kind === "hooks" && i.target === "codex")
+    ? " Codex runs new hooks only after you allow them: type /hooks in Codex once and trust them."
+    : "";
+  return start + trust;
+};
 
 /** Would applyInstall change anything? */
 export const planHasWork = (plan) => plan.items.some((i) => i.status && i.status !== "same" && !i.blocked);
@@ -490,7 +594,7 @@ export const planHasWork = (plan) => plan.items.some((i) => i.status && i.status
 /** The plan as lines of text. `tilde` shortens paths. */
 export function describePlan(plan, tilde = (p) => p) {
   const word = { new: "new", same: "already there", differs: "replaces what is there (backed up)" };
-  const out = [`${plan.name} — for ${plan.targets.map((t) => (t === "gu" ? "gu" : "Claude Code")).join(" and ")}`];
+  const out = [`${plan.name} — for ${plan.targets.map((t) => LABELS[t]).join(" and ")}`];
   for (const it of plan.items) {
     if (it.kind === "runtime") out.push(`  runtime (${it.files} files) → ${tilde(it.to)}  ${word[it.status]}`);
     if (it.kind === "python") out.push(`  Python venv in the runtime, packages from ${it.requirements}  ${it.status === "same" ? word.same : "built here"}`);
@@ -516,7 +620,7 @@ async function main(argv) {
   const home = at >= 0 ? argv[at + 1] : homedir();
   const src = argv.find((a, i) => !a.startsWith("--") && argv[i - 1] !== "--home") ?? dirname(fileURLToPath(import.meta.url));
   if (has("--help") || has("-h")) {
-    console.log("node install.mjs [package] [--gu] [--claude] [--home <dir>] [--dry-run] [--yes]\n  Installs a gu skill package. With neither --gu nor --claude, installs for every tool that is set up here.");
+    console.log("node install.mjs [package] [--gu] [--claude] [--codex] [--gemini] [--home <dir>] [--dry-run] [--yes]\n  Installs a gu skill package. With no tool named, installs for every one of them that is set up here.");
     return 0;
   }
   if (Number(process.versions.node.split(".")[0]) < 18) {

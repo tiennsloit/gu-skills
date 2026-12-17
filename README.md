@@ -1,12 +1,12 @@
 # gu skills
 
-Skills for [gu](https://gucli.com) and Claude Code: plain instructions (and for some, a small runtime) that an AI coding agent loads when the task fits.
+Skills for [gu](https://gucli.com), Claude Code, Codex and Gemini CLI: plain instructions (and for some, a small runtime) that an AI coding agent loads when the task fits.
 
 This repository is the same set that gucli.com serves. It is on GitHub so it can be installed from networks that block other sites.
 
 | Skill | What it does |
 |---|---|
-| [`claude-session-memory-orchestration`](skills/claude-session-memory-orchestration/skill/SKILL.md) | Project memory shared by gu and Claude Code: every step of a task is saved, so unfinished work can be picked up later, in either tool. |
+| [`claude-session-memory-orchestration`](skills/claude-session-memory-orchestration/skill/SKILL.md) | Project memory shared by gu, Claude Code, Codex and Gemini CLI: every step of a task is saved, so unfinished work can be picked up later, in any of them. |
 | [`code-review`](skills/code-review/SKILL.md) | Review a diff or pull request for real bugs. |
 | [`systematic-debugging`](skills/systematic-debugging/SKILL.md) | Find the root cause before changing code. |
 | [`git-commit-and-pr`](skills/git-commit-and-pr/SKILL.md) | Clear commit messages and pull request descriptions. |
@@ -33,7 +33,18 @@ No git? Download the repository as a ZIP from the green **Code** button, unzip i
 
 The installer shows what it will change and asks first. Options:
 - `--yes` installs without asking.
-- `--claude` or `--gu` picks the tool. By default it installs for whichever of the two is set up on this computer.
+- `--claude`, `--gu`, `--codex` or `--gemini` picks the tool. By default it installs for every one of them that is set up on this computer.
+
+What goes where:
+
+| Tool | Skill | MCP server | Hooks |
+|---|---|---|---|
+| Claude Code | `~/.claude/skills/` | `~/.claude.json` | `~/.claude/settings.json` |
+| gu | `~/.gu/skills/` | `~/.gu/mcp.json` | `~/.gu/settings.json` |
+| Codex | `~/.agents/skills/` | `~/.codex/config.toml` | `~/.codex/hooks.json` |
+| Gemini CLI | `~/.agents/skills/` | `~/.gemini/settings.json` | `~/.gemini/settings.json` |
+
+In Codex, type `/hooks` once after installing and trust the new hooks: Codex does not run them before that. Codex and Gemini CLI support is new; please open an issue if something does not work.
 
 ## Install one of the plain skills
 
